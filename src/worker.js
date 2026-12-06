@@ -372,6 +372,43 @@ async function listTasks(env, user, url) {
   return json({ tasks });
 }
 
+// One task opened from a shared link (/#task/<id>). Any signed-in person can view a member's task,
+// so it can be passed around the team. An admin's private to-do stays visible only to that admin,
+// and blocker notes are shown only to the assignee and admins.
+async function getTask(env, user, id) {
+  const t = await env.DB.prepare(
+    `SELECT t.id, t.title, t.description, t.deadline, t.status, t.priority, t.completed_at, t.created_at,
+            t.assignee_id, t.assigned_by, t.recurring_id, r.repeat AS repeat,
+            u.name AS assignee_name, u.team AS assignee_team, u.role AS assignee_role, b.name AS assigned_by_name
+       FROM tasks t JOIN users u ON u.id = t.assignee_id
+       LEFT JOIN users b ON b.id = t.assigned_by
+       LEFT JOIN recurring_tasks r ON r.id = t.recurring_id
+      WHERE t.id = ?`
+  ).bind(id).first();
+  // Same answer for "missing" and "private" so links cannot be used to probe for private tasks.
+  if (!t || (t.assignee_role === 'admin' && t.assignee_id !== user.id)) return fail(404, 'This task does not exist or is not shared with you.');
+
+  let blockers = [];
+  if (user.role === 'admin' || t.assignee_id === user.id) {
+    const { results } = await env.DB.prepare(
+      `SELECT b.id, b.body, b.created_at, a.name AS author_name
+         FROM task_blockers b JOIN users a ON a.id = b.author_id
+        WHERE b.task_id = ? AND b.resolved_at IS NULL ORDER BY b.created_at ASC`
+    ).bind(id).all();
+    blockers = results;
+  }
+  const { assigned_by, assignee_role, ...rest } = t;
+  return json({
+    task: {
+      ...rest,
+      priority: Number(t.priority) || 0,
+      self_added: assigned_by === t.assignee_id,
+      personal: assignee_role === 'admin',
+      blockers,
+    },
+  });
+}
+
 async function createTasks(request, env, user) {
   const body = await readJson(request);
   const title = clean(body.title, 200);
@@ -409,10 +446,44 @@ async function createTasks(request, env, user) {
 }
 
 const MEMBER_OPEN_SELF_TASKS = 100;
+const MEMBER_SELF_SCHEDULES = 30;
+
+async function countOwnSchedules(env, user) {
+  const row = await env.DB.prepare(
+    'SELECT COUNT(*) AS n FROM recurring_tasks WHERE assignee_id = ? AND assigned_by = ? AND active = 1'
+  ).bind(user.id, user.id).first();
+  return row.n;
+}
+
+// A member sets up a repeating task for themselves (same schedules as the admin panel, no priority).
+async function createOwnRecurring(env, user, title, description, body) {
+  const sched = parseSchedule(body);
+  if (sched.error) return fail(400, sched.error);
+  if ((await countOwnSchedules(env, user)) >= MEMBER_SELF_SCHEDULES) {
+    return fail(400, `You already have ${MEMBER_SELF_SCHEDULES} active repeating tasks. Pause or delete some first.`);
+  }
+  const res = await env.DB.prepare(
+    `INSERT INTO recurring_tasks (title, description, assignee_id, assigned_by, priority, repeat, weekday, due_time, active, created_at)
+     VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?)`
+  ).bind(title, description, user.id, user.id, sched.repeat, sched.weekday, sched.due_time, Date.now()).run();
+  const r = { id: res.meta.last_row_id, title, description, assignee_id: user.id, assigned_by: user.id, priority: 0, ...sched };
+  const today = await materialize(env, r, tzOf(env), { skipIfPast: true });
+  // For 'added' entries old_value is otherwise unused; here it carries the schedule so the log can say how often.
+  await logEvent(env, user, 'added', { id: null, title }, scheduleLabel(sched), null);
+  await emit(env, { by: user.id, users: [user.id], admins: true, adminText: `${user.name} added a repeating task: ${q(title)}` });
+  return json({ ok: true, repeating: true, today }, 201);
+}
+
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function scheduleLabel(s) {
+  const base = s.repeat === 'daily' ? 'Every day' : s.repeat === 'weekdays' ? 'Every weekday' : `Every ${DAY_NAMES[s.weekday]}`;
+  return s.due_time ? `${base} by ${s.due_time}` : base;
+}
 
 // A person's own to-do item. For an admin it is private. For a member it is a normal task
 // that admins can see in All tasks, and adding it is written to the activity log.
 // Only admins set priority, so a member's task always starts with none.
+// Members may also make it repeat (body.repeat = daily | weekdays | weekly).
 async function createOwnTask(request, env, user) {
   const body = await readJson(request);
   const title = clean(body.title, 200);
@@ -420,6 +491,7 @@ async function createOwnTask(request, env, user) {
   const dl = parseDeadline(body.deadline);
   const isMember = user.role !== 'admin';
   if (!title) return fail(400, 'Give the task a title.');
+  if (isMember && body.repeat) return createOwnRecurring(env, user, title, description, body);
   if (!dl.ok) return fail(400, 'That deadline is not a valid date.');
 
   if (isMember) {
@@ -608,15 +680,23 @@ function parseSchedule(body, base = {}) {
   return { repeat, weekday, due_time: due };
 }
 
-async function listRecurring(env) {
-  const { results } = await env.DB.prepare(
-    `SELECT r.id, r.title, r.description, r.assignee_id, r.priority, r.repeat, r.weekday, r.due_time, r.active,
+// Admins see every schedule. A member sees the schedules that create tasks for them;
+// `self_made` marks the ones they set up themselves (the only ones they can change).
+async function listRecurring(env, user) {
+  const admin = user.role === 'admin';
+  const stmt = env.DB.prepare(
+    `SELECT r.id, r.title, r.description, r.assignee_id, r.assigned_by, r.priority, r.repeat, r.weekday, r.due_time, r.active,
             u.name AS assignee_name, u.team AS assignee_team
-       FROM recurring_tasks r JOIN users u ON u.id = r.assignee_id
-      ORDER BY r.active DESC, r.title COLLATE NOCASE`
-  ).all();
-  return json({ recurring: results });
+       FROM recurring_tasks r JOIN users u ON u.id = r.assignee_id` +
+      (admin ? '' : ' WHERE r.assignee_id = ?') +
+      ' ORDER BY r.active DESC, r.title COLLATE NOCASE'
+  );
+  const { results } = await (admin ? stmt : stmt.bind(user.id)).all();
+  return json({ recurring: results.map(({ assigned_by, ...r }) => ({ ...r, self_made: assigned_by === r.assignee_id })) });
 }
+
+// A member may change only schedules they made for themselves.
+const ownSchedule = (user, r) => user.role === 'admin' || (r.assignee_id === user.id && r.assigned_by === user.id);
 
 async function createRecurring(request, env, user) {
   const body = await readJson(request);
@@ -650,19 +730,24 @@ async function createRecurring(request, env, user) {
 
 async function updateRecurring(request, env, user, id) {
   const r = await env.DB.prepare('SELECT * FROM recurring_tasks WHERE id = ?').bind(id).first();
-  if (!r) return fail(404, 'Repeating task not found.');
+  if (!r || !ownSchedule(user, r)) return fail(404, 'Repeating task not found.');
+  const isMember = user.role !== 'admin';
   const body = await readJson(request);
 
   const title = body.title !== undefined ? clean(body.title, 200) : r.title;
   const description = body.description !== undefined ? clean(body.description, 2000) : r.description;
-  const priority = body.priority !== undefined ? normPriority(body.priority) : r.priority;
+  // Members cannot set priority or move a schedule to someone else.
+  const priority = !isMember && body.priority !== undefined ? normPriority(body.priority) : r.priority;
   const active = body.active !== undefined ? (body.active ? 1 : 0) : r.active;
   const sched = parseSchedule(body, r);
   if (!title) return fail(400, 'Give the task a title.');
   if (sched.error) return fail(400, sched.error);
+  if (isMember && active && !r.active && (await countOwnSchedules(env, user)) >= MEMBER_SELF_SCHEDULES) {
+    return fail(400, `You already have ${MEMBER_SELF_SCHEDULES} active repeating tasks. Pause or delete some first.`);
+  }
 
   let assignee = r.assignee_id;
-  if (body.assignee_id !== undefined && Number(body.assignee_id) !== r.assignee_id) {
+  if (!isMember && body.assignee_id !== undefined && Number(body.assignee_id) !== r.assignee_id) {
     assignee = Number(body.assignee_id);
     const person = await env.DB.prepare("SELECT id FROM users WHERE id = ? AND active = 1 AND role = 'member'").bind(assignee).first();
     if (!person) return fail(400, 'Pick an active member.');
@@ -670,15 +755,19 @@ async function updateRecurring(request, env, user, id) {
   await env.DB.prepare(
     `UPDATE recurring_tasks SET title = ?, description = ?, priority = ?, repeat = ?, weekday = ?, due_time = ?, active = ?, assignee_id = ? WHERE id = ?`
   ).bind(title, description, priority, sched.repeat, sched.weekday, sched.due_time, active, assignee, id).run();
+  if (isMember) await emit(env, { by: user.id, users: [user.id], admins: true });
   return json({ ok: true });
 }
 
 // Past copies stay in the task list; only the schedule is removed.
-async function deleteRecurring(env, id) {
+async function deleteRecurring(env, user, id) {
+  const r = await env.DB.prepare('SELECT * FROM recurring_tasks WHERE id = ?').bind(id).first();
+  if (!r || !ownSchedule(user, r)) return fail(404, 'Repeating task not found.');
   await env.DB.batch([
     env.DB.prepare('UPDATE tasks SET recurring_id = NULL WHERE recurring_id = ?').bind(id),
     env.DB.prepare('DELETE FROM recurring_tasks WHERE id = ?').bind(id),
   ]);
+  if (user.role !== 'admin') await emit(env, { by: user.id, users: [user.id], admins: true });
   return json({ ok: true });
 }
 
@@ -1097,6 +1186,7 @@ export default {
       const taskMatch = path.match(/^\/api\/tasks\/(\d+)$/);
       if (taskMatch) {
         const id = Number(taskMatch[1]);
+        if (method === 'GET') return await getTask(env, user, id);
         if (method === 'PATCH' || method === 'PUT') return await updateTask(request, env, user, id);
         if (method === 'DELETE') return await deleteTask(env, user, id);
       }
@@ -1118,8 +1208,16 @@ export default {
       if (avMatch && method === 'GET') return await getAvatar(env, user, Number(avMatch[1]));
       if (avMatch && method === 'DELETE') return await removeAvatar(env, user, Number(avMatch[1]));
 
+      // Repeating schedules: members list theirs and change the ones they made (checked in the handlers)
+      const recMatch = path.match(/^\/api\/recurring\/(\d+)$/);
+      if (user.role !== 'admin') {
+        if (path === '/api/recurring' && method === 'GET') return await listRecurring(env, user);
+        if (recMatch && method === 'PATCH') return await updateRecurring(request, env, user, Number(recMatch[1]));
+        if (recMatch && method === 'DELETE') return await deleteRecurring(env, user, Number(recMatch[1]));
+      }
+
       // Everything below is admin only
-      // (/api/tasks/mine is open to members too: they add tasks for themselves)
+      // (/api/tasks/mine is open to members too: they add tasks for themselves, including repeating ones)
       const adminOnly =
         (path === '/api/tasks' && method === 'POST') ||
         /^\/api\/log(\/|$)/.test(path) ||
@@ -1149,11 +1247,10 @@ export default {
       if (userMatch && method === 'PATCH') return await refreshAdmins(() => updateUser(request, env, user, Number(userMatch[1])));
       if (userMatch && method === 'DELETE') return await refreshAdmins(() => deleteUser(env, user, Number(userMatch[1])));
 
-      if (path === '/api/recurring' && method === 'GET') return await listRecurring(env);
+      if (path === '/api/recurring' && method === 'GET') return await listRecurring(env, user);
       if (path === '/api/recurring' && method === 'POST') return await createRecurring(request, env, user);
-      const recMatch = path.match(/^\/api\/recurring\/(\d+)$/);
       if (recMatch && method === 'PATCH') return await refreshAdmins(() => updateRecurring(request, env, user, Number(recMatch[1])));
-      if (recMatch && method === 'DELETE') return await refreshAdmins(() => deleteRecurring(env, Number(recMatch[1])));
+      if (recMatch && method === 'DELETE') return await refreshAdmins(() => deleteRecurring(env, user, Number(recMatch[1])));
 
       if (path === '/api/teams' && method === 'GET') return await listTeams(env);
       if (path === '/api/teams' && method === 'POST') return await refreshAdmins(() => createTeam(request, env));

@@ -571,3 +571,11 @@ fieldset { border: 1px solid var(--line); border-radius: var(--radius-sm); margi
 }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Shared task (opened from a direct link) and the Copy link button */
+.link:not(.warn) .ico { vertical-align: -2px; margin-right: .3rem; }
+.shared-task { display: grid; gap: 12px; margin: 4px 0 8px; }
+.shared-task .desc, .shared-task .hint { margin: 0; }
+.shared-task > .link { justify-self: start; }
+.chip.status-in_progress { background: var(--blue-soft); color: var(--blue); }
+.chip.status-done { background: var(--accent-soft); color: var(--accent); }

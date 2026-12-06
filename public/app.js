@@ -84,6 +84,7 @@
     copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
     log: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    share: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
     alert: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
   };
 
@@ -261,6 +262,73 @@
     ['none', 'No deadline'],
   ];
 
+  /* ---------- direct task links (#task/<id>) ---------- */
+
+  const taskLink = (t) => `${location.origin}/#task/${t.id}`;
+  const linkedTaskId = () => {
+    const m = /^#\/?task\/(\d+)$/.exec(location.hash);
+    return m ? Number(m[1]) : null;
+  };
+  // Remove #task/<id> from the address bar without adding a history entry.
+  const clearTaskHash = () => {
+    if (linkedTaskId() !== null) history.replaceState(null, '', location.pathname + location.search);
+  };
+
+  async function copyTaskLink(t) {
+    const url = taskLink(t);
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('Task link copied. Anyone on the team can open it after signing in.');
+    } catch {
+      window.prompt('Copy this link to share the task:', url);
+    }
+  }
+
+  // Opens the task named in the address bar (a shared link), read-only.
+  async function openLinkedTask() {
+    const id = linkedTaskId();
+    if (id === null || !state.user) return;
+    let t;
+    try {
+      t = (await api('/tasks/' + id)).task;
+    } catch (e) {
+      clearTaskHash();
+      toast(e.message);
+      return;
+    }
+    const d = dueInfo(t);
+    const mine = t.assignee_id === state.user.id;
+    const body = h(
+      'div',
+      { class: 'shared-task' },
+      t.description ? h('p', { class: 'desc' }, t.description) : null,
+      h(
+        'div',
+        { class: 'chips' },
+        h('span', { class: 'chip status-' + t.status }, STATUS_LABEL[t.status]),
+        t.priority && t.status !== 'done' ? h('span', { class: `chip prio p${t.priority}` }, icon('zap', 13), PRIO_LABEL[t.priority]) : null,
+        t.repeat ? h('span', { class: 'chip repeat' }, icon('repeat', 13), REPEAT_SHORT[t.repeat]) : null,
+        t.self_added && !t.personal ? h('span', { class: 'chip self' }, icon('plus', 13), 'Self-added') : null,
+        t.status === 'done'
+          ? h('span', { class: 'chip done' }, icon('check', 14), d.rel)
+          : h('span', { class: 'chip ' + d.tone }, icon('clock', 14), d.when, d.rel ? ` · ${d.rel}` : ''),
+        t.blockers.length ? h('span', { class: 'chip blocked' }, icon('alert', 13), 'Blocked') : null
+      ),
+      h(
+        'p',
+        { class: 'hint' },
+        t.personal ? 'Your private task.' : `Assigned to ${mine ? 'you' : t.assignee_name}${t.assignee_team ? ` (${t.assignee_team})` : ''}`,
+        !t.personal && t.assigned_by_name && !t.self_added ? ` · by ${t.assigned_by_name}` : '',
+        ` · created ${fmtShort(new Date(t.created_at))}`
+      ),
+      t.blockers.length
+        ? h('div', { class: 'blockers' }, t.blockers.map((b) => h('div', { class: 'blocker' }, icon('alert', 16), h('div', { class: 'blocker-body' }, h('p', null, b.body), h('small', null, `${b.author_name} · ${timeAgo(b.created_at)}`)))))
+        : null,
+      t.personal ? null : h('button', { class: 'link', type: 'button', onclick: () => copyTaskLink(t) }, icon('share', 14), 'Copy link')
+    );
+    infoDialog({ title: t.title, body, onClose: clearTaskHash });
+  }
+
   /* ---------- WhatsApp (click-to-send via the admin's own WhatsApp) ---------- */
 
   function waText(person, task, kind) {
@@ -288,7 +356,7 @@
       due = ` Due: ${fmtDate(d)}, ${fmtTime(d)}.`;
     }
     const note = kind !== 'blocker' && task.description ? `\n${task.description.slice(0, 300)}` : '';
-    return `${flag}${lead}${due}${note}\nOpen your tasks: ${location.origin}`;
+    return `${flag}${lead}${due}${note}\n${task.id ? `Open the task: ${taskLink(task)}` : `Open your tasks: ${location.origin}`}`;
   }
 
   function waButton(person, task, kind) {
@@ -374,6 +442,7 @@
     if (state.user.role === 'admin') await Promise.all([loadUsers(), loadTeams(), loadLogUnread()]);
     render();
     startLive();
+    openLinkedTask(); // arrived through a shared task link
   }
 
   async function go(view) {
@@ -384,7 +453,7 @@
     state.animate = true;
     try {
       if (view === 'people' || view === 'teams') await Promise.all([loadUsers(), loadTeams()]);
-      else if (view === 'recurring') await Promise.all([loadUsers(), loadRecurring()]);
+      else if (view === 'recurring') await Promise.all([state.user.role === 'admin' ? loadUsers() : null, loadRecurring()]);
       else if (view === 'sheets') await loadResources();
       else if (view === 'log') await Promise.all([loadUsers(), loadLog({ fresh: true })]);
       else {
@@ -430,7 +499,7 @@
     try {
       await loadTasks();
       if (state.user.role === 'admin') await Promise.all([loadUsers(), loadTeams()]);
-      if (state.view === 'recurring' && state.user.role === 'admin') await loadRecurring();
+      if (state.view === 'recurring') await loadRecurring();
       if (state.view === 'sheets') await loadResources();
       if (state.user.role === 'admin') {
         if (state.view === 'log') await loadLog(); // already looking at it: new entries count as read
@@ -576,7 +645,7 @@
       },
       logoMark(),
       h('h1', null, ORG),
-      h('p', { class: 'sub' }, 'Sign in to see your tasks.'),
+      h('p', { class: 'sub' }, linkedTaskId() !== null ? 'Sign in to view the shared task.' : 'Sign in to see your tasks.'),
       field('Username', 'username', 'text', { autocomplete: 'username', required: true, autocapitalize: 'none' }),
       field('Password', 'password', 'password', { autocomplete: 'current-password', required: true }),
       err,
@@ -725,6 +794,7 @@
     const admin = state.user.role === 'admin';
     const tabs = [['mine', 'My tasks', 'Mine', 'tasks']];
     if (admin) tabs.push(['all', 'All tasks', 'All', 'layers'], ['log', 'Log', 'Log', 'log'], ['recurring', 'Repeating', 'Repeat', 'repeat'], ['people', 'People', 'People', 'users'], ['teams', 'Teams', 'Teams', 'tag']);
+    else tabs.push(['recurring', 'Repeating', 'Repeat', 'repeat']); // members manage the repeating tasks they set up
     tabs.push(['sheets', 'Sheets', 'Sheets', 'grid']);
 
     const nav = h(
@@ -970,6 +1040,8 @@
     }
     // Members can edit tasks they added for themselves (not delete them); admins manage everything.
     const ownAdded = mine && !personal && t.self_added && state.user.role === 'member';
+    // Every shareable task gets a direct link (an admin's private to-do is not shareable).
+    if (!personal) actions.push(h('button', { class: 'link', type: 'button', title: 'Copy a direct link to this task', onclick: () => copyTaskLink(t) }, icon('share', 14), 'Copy link'));
     if (manage || ownAdded) actions.push(h('button', { class: 'link', type: 'button', onclick: () => taskDialog(t) }, 'Edit'));
     if (manage) actions.push(h('button', { class: 'link danger', type: 'button', onclick: () => removeTask(t) }, 'Delete'));
 
@@ -1099,7 +1171,8 @@
       timeLabel.hidden = !repeatSel.value;
       onToggle(!!repeatSel.value);
     });
-    const repeatLabel = h('label', { class: 'field' }, h('span', null, 'Repeat'), repeatSel, h('small', null, 'A repeating task appears in the person\'s list automatically each time it is due.'));
+    const who = state.user.role === 'admin' ? "the person's" : 'your';
+    const repeatLabel = h('label', { class: 'field' }, h('span', null, 'Repeat'), repeatSel, h('small', null, `A repeating task appears in ${who} list automatically each time it is due.`));
     return [repeatLabel, dayLabel, timeLabel];
   }
 
@@ -1134,7 +1207,7 @@
     dlg.showModal();
   }
 
-  function infoDialog({ title, intro, body, closeLabel = 'Close' }) {
+  function infoDialog({ title, intro, body, closeLabel = 'Close', onClose }) {
     const dlg = h('dialog', { class: 'dlg' });
     dlg.append(
       h(
@@ -1146,7 +1219,7 @@
         h('div', { class: 'dlg-actions' }, h('button', { class: 'btn primary', type: 'button', onclick: () => dlg.close() }, closeLabel))
       )
     );
-    dlg.addEventListener('close', () => dlg.remove());
+    dlg.addEventListener('close', () => { dlg.remove(); if (onClose) onClose(); });
     document.body.append(dlg);
     dlg.showModal();
   }
@@ -1176,8 +1249,10 @@
 
   function taskDialog(task, opts = {}) {
     const editing = !!task;
-    // A "personal" task is an admin's own to-do: no assignee, private to that admin.
-    const personal = task ? task.assignee_id === state.user.id : state.view === 'mine';
+    const isAdmin = state.user.role === 'admin';
+    // A "personal" task is one the person adds for themselves (no assignee field).
+    // For an admin it is a private to-do; members only ever add tasks for themselves.
+    const personal = task ? task.assignee_id === state.user.id : state.view === 'mine' || !isAdmin;
     const members = state.users.filter((u) => u.role === 'member' && (u.active || (task && u.id === task.assignee_id)));
 
     let assigneeField = null;
@@ -1226,14 +1301,16 @@
       h('input', { type: 'datetime-local', name: 'deadline', value: task && task.deadline ? toLocalInput(task.deadline) : '' }),
       h('small', null, 'Leave empty for no deadline.')
     );
-    const repeatFields = !personal && !editing ? scheduleFields({ repeat: opts.repeating ? 'daily' : '' }, (rep) => { deadlineLabel.hidden = rep; }) : [];
+    // Repeat is offered when assigning, and to members adding a task for themselves.
+    // (An admin's private to-do does not repeat: repeating copies are only made for members.)
+    const canRepeat = !editing && (!personal || !isAdmin);
+    const repeatFields = canRepeat ? scheduleFields({ repeat: opts.repeating ? 'daily' : '' }, (rep) => { deadlineLabel.hidden = rep; }) : [];
 
-    const isAdmin = state.user.role === 'admin';
     formDialog({
       title: opts.repeating ? 'Add a repeating task' : personal ? (editing ? 'Edit your task' : 'Add a task for yourself') : editing ? 'Edit task' : 'Assign a task',
       submit: opts.repeating ? 'Schedule task' : editing ? 'Save changes' : personal ? 'Add task' : 'Assign task',
       fields: [
-        !isAdmin ? h('p', { class: 'hint' }, editing ? 'Your admin is told when you change the deadline.' : 'Your admin can see tasks you add, and is told when you add or finish one.') : null,
+        !isAdmin ? h('p', { class: 'hint' }, editing ? 'Your admin is told when you change the deadline.' : 'Your admin can see tasks you add (including repeating ones), and is told when you add or finish one.') : null,
         h('label', { class: 'field' }, h('span', null, 'Title'), h('input', { type: 'text', name: 'title', required: true, maxlength: 200, value: task ? task.title : '' })),
         h('label', { class: 'field' }, h('span', null, 'Details (optional)'), h('textarea', { name: 'description', maxlength: 2000 }, task ? task.description : '')),
         deadlineLabel,
@@ -1250,6 +1327,23 @@
           priority: Number(fd.get('priority')) || 0,
         };
         let after = null;
+        if (personal && !isAdmin && !editing && fd.get('repeat')) {
+          const r = await api('/tasks/mine', {
+            method: 'POST',
+            body: {
+              title: body.title,
+              description: body.description,
+              repeat: fd.get('repeat'),
+              weekday: Number(fd.get('weekday')),
+              due_time: fd.get('due_time') || null,
+            },
+          });
+          await loadTasks();
+          if (state.view === 'recurring') await loadRecurring();
+          render();
+          toast(r.today ? 'Repeating task added. Today\'s copy is on your list.' : 'Repeating task added. The first copy appears on its next day.');
+          return null;
+        }
         if (personal) {
           if (editing) await api('/tasks/' + task.id, { method: 'PUT', body });
           else await api('/tasks/mine', { method: 'POST', body });
@@ -1472,6 +1566,7 @@
   /* ---------- repeating tasks (admins) ---------- */
 
   function recurringDialog(r) {
+    const isAdmin = state.user.role === 'admin';
     const members = state.users.filter((u) => u.role === 'member' && (u.active || u.id === r.assignee_id));
     formDialog({
       title: 'Edit repeating task',
@@ -1480,28 +1575,31 @@
         h('label', { class: 'field' }, h('span', null, 'Title'), h('input', { type: 'text', name: 'title', required: true, maxlength: 200, value: r.title })),
         h('label', { class: 'field' }, h('span', null, 'Details (optional)'), h('textarea', { name: 'description', maxlength: 2000 }, r.description)),
         ...scheduleFields({ repeat: r.repeat, weekday: r.weekday, due_time: r.due_time }),
-        priorityField(r.priority),
-        h(
-          'label',
-          { class: 'field' },
-          h('span', null, 'Assigned to'),
-          h('select', { name: 'assignee', value: String(r.assignee_id) }, members.map((u) => h('option', { value: String(u.id) }, u.name + (u.team ? ` (${u.team})` : ''))))
-        ),
+        // Members edit only their own schedules: no priority, no reassigning.
+        isAdmin ? priorityField(r.priority) : null,
+        isAdmin
+          ? h(
+              'label',
+              { class: 'field' },
+              h('span', null, 'Assigned to'),
+              h('select', { name: 'assignee', value: String(r.assignee_id) }, members.map((u) => h('option', { value: String(u.id) }, u.name + (u.team ? ` (${u.team})` : ''))))
+            )
+          : null,
       ],
       onSubmit: async (fd) => {
         if (!fd.get('repeat')) throw new Error('Pick how often it repeats, or delete the schedule.');
-        await api('/recurring/' + r.id, {
-          method: 'PATCH',
-          body: {
-            title: fd.get('title'),
-            description: fd.get('description'),
-            repeat: fd.get('repeat'),
-            weekday: Number(fd.get('weekday')),
-            due_time: fd.get('due_time') || null,
-            priority: Number(fd.get('priority')) || 0,
-            assignee_id: Number(fd.get('assignee')),
-          },
-        });
+        const body = {
+          title: fd.get('title'),
+          description: fd.get('description'),
+          repeat: fd.get('repeat'),
+          weekday: Number(fd.get('weekday')),
+          due_time: fd.get('due_time') || null,
+        };
+        if (isAdmin) {
+          body.priority = Number(fd.get('priority')) || 0;
+          body.assignee_id = Number(fd.get('assignee'));
+        }
+        await api('/recurring/' + r.id, { method: 'PATCH', body });
         await loadRecurring();
         render();
         toast('Schedule updated. Changes apply from the next copy.');
@@ -1533,8 +1631,10 @@
   }
 
   function recurringView() {
+    const isAdmin = state.user.role === 'admin';
     const cards = state.recurring.map((r) => {
-      const person = state.users.find((u) => u.id === r.assignee_id);
+      const person = isAdmin ? state.users.find((u) => u.id === r.assignee_id) : state.user;
+      const canChange = isAdmin || r.self_made; // members change only what they set up themselves
       return h(
         'li',
         { class: 'card' + (r.active ? '' : ' off') },
@@ -1544,16 +1644,19 @@
           { class: 'chips' },
           h('span', { class: 'chip repeat' }, icon('repeat', 13), scheduleText(r)),
           r.priority ? h('span', { class: `chip prio p${r.priority}` }, icon('zap', 13), PRIO_LABEL[r.priority]) : null,
+          r.self_made ? h('span', { class: 'chip self' }, icon('plus', 13), 'Self-added') : !isAdmin ? h('span', { class: 'chip' }, 'Set by admin') : null,
           r.active ? null : h('span', { class: 'chip' }, 'Paused')
         ),
         r.description ? h('p', { class: 'desc' }, r.description) : null,
-        h(
-          'div',
-          { class: 'row-actions' },
-          h('button', { class: 'link', type: 'button', onclick: () => recurringDialog(r) }, 'Edit'),
-          h('button', { class: 'link', type: 'button', onclick: () => toggleRecurring(r) }, r.active ? 'Pause' : 'Resume'),
-          h('button', { class: 'link danger', type: 'button', onclick: () => removeRecurring(r) }, 'Delete')
-        )
+        canChange
+          ? h(
+              'div',
+              { class: 'row-actions' },
+              h('button', { class: 'link', type: 'button', onclick: () => recurringDialog(r) }, 'Edit'),
+              h('button', { class: 'link', type: 'button', onclick: () => toggleRecurring(r) }, r.active ? 'Pause' : 'Resume'),
+              h('button', { class: 'link danger', type: 'button', onclick: () => removeRecurring(r) }, 'Delete')
+            )
+          : null
       );
     });
     return h(
@@ -1565,7 +1668,9 @@
         h('div', null, h('h1', null, 'Repeating tasks'), h('p', { class: 'summary' }, `${plural(state.recurring.filter((r) => r.active).length, 'active schedule')}${state.tz ? ` · ${state.tz} time` : ''}`)),
         h('button', { class: 'btn primary', type: 'button', onclick: () => taskDialog(null, { repeating: true }) }, icon('plus', 18), 'Add repeating task')
       ),
-      cards.length ? h('ul', { class: 'cards' }, stagger(cards)) : emptyState('No repeating tasks yet. Add one and it will appear in the person\'s list every day (or week) automatically.')
+      cards.length
+        ? h('ul', { class: 'cards' }, stagger(cards))
+        : emptyState(isAdmin ? 'No repeating tasks yet. Add one and it will appear in the person\'s list every day (or week) automatically.' : 'No repeating tasks yet. Add one and it will appear in your list every day (or week) automatically.')
     );
   }
 
@@ -1760,6 +1865,10 @@
   // One sentence per entry, built from text nodes only.
   function logSentence(e) {
     const title = h('strong', { class: 'log-task' }, `“${e.task_title}”`);
+    if (e.kind === 'added' && e.old_value) {
+      // old_value holds the schedule when the employee set up a repeating task
+      return [h('strong', null, e.actor_name), ' added a repeating task for themselves: ', title, ` · ${e.old_value}`];
+    }
     if (e.kind === 'added') {
       return [h('strong', null, e.actor_name), ' added a task for themselves: ', title, e.new_value ? ` · due ${fmtWhen(e.new_value)}` : ' · no deadline'];
     }
@@ -1920,6 +2029,12 @@
       else if (live.dirty) liveRefresh();
     });
     document.body.append(photoInput);
+    // A task link pasted into an already-open tab only changes the hash.
+    window.addEventListener('hashchange', () => {
+      if (!state.user || linkedTaskId() === null) return;
+      document.querySelectorAll('dialog.dlg[open]').forEach((d) => d.close());
+      openLinkedTask();
+    });
     document.addEventListener('click', closeMenus);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenus(); });
     try {
