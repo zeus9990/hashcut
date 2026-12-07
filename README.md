@@ -7,6 +7,7 @@ A small task manager for your organisation, running entirely on Cloudflare (Work
 - **Activity log (admins):** the **Log** tab lists what employees do on their own: adding a task for themselves, finishing a task, and changing the deadline of a task they added (with the old and new time). Progress changes (To do / In progress) are not logged. A **red dot** on the Log tab shows there are entries you have not read yet; it clears when you open the tab, and new entries are tagged **New** until you leave. Entries are kept for 90 days.
 - **Priority levels:** admins can mark a task as **1st, 2nd or 3rd priority**. Each level has its own coloured tag (1st pulses red), and priority tasks are pinned to the top of the person's list in that order. The WhatsApp message names the level. Admins can filter All tasks by level.
 - **Repeating tasks:** admins can make a task repeat **every day, every weekday (Mon-Fri) or every week**, with an optional due time. A fresh copy appears in the person's list automatically each time it is due, tagged "Daily" / "Weekdays" / "Weekly". The **Repeating** tab lists every schedule with Edit, Pause/Resume and Delete. Copies already created are kept if a schedule is deleted.
+- **Notes:** a **Notes** tab for everyone, for short "what to do next" lists, meeting notes (with the meeting date) and general notes. Notes are private unless you tick **Share with the whole team**; shared notes appear for everyone live. Search, filter by type, and pin the important ones. Only the author can edit or delete a note; admins can also edit or delete shared notes.
 - **Sheets & materials:** every person (members and admins) has a **Sheets** tab to save the links they work with: Google Sheets, Excel online / SharePoint, Drive folders, docs. Each link has a name, optional group and note; you can pin favourites, search, filter by group, copy the link and open it in one tap. Links are private to each person. Excel files themselves are not uploaded; the link to them is saved.
 - **Profile photos:** anyone can add or change their photo from the avatar menu (it is shrunk to a small square in the browser before upload). Admins can remove anyone's photo.
 - **Blockers:** a person can tap "Report a blocker" on a task and describe what is holding it up. Admins see a "Blocked" tag, the note, who wrote it and when, plus an alert strip on All tasks. Anyone involved can mark it resolved.
@@ -74,7 +75,7 @@ It runs on the Workers Free plan (Durable Objects are limited to SQLite-backed o
 Run each migration you have not run yet, in order, once each in the D1 console (Storage & Databases > D1 > team-tasks-db > Console), or from VS Code:
 
 ```bash
-npx wrangler d1 execute team-tasks-db --remote --file=migrations/006_activity_log.sql
+npx wrangler d1 execute team-tasks-db --remote --file=migrations/007_notes.sql
 ```
 
 1. `migrations/002_teams.sql` - the Teams list.
@@ -82,6 +83,7 @@ npx wrangler d1 execute team-tasks-db --remote --file=migrations/006_activity_lo
 3. `migrations/004_priority_and_blockers.sql` - priority tags and blocker notes.
 4. `migrations/005_repeating_sheets_photos.sql` - repeating tasks, saved sheets and profile photos.
 5. `migrations/006_activity_log.sql` - the activity log and the red-dot "read up to here" marker for each admin.
+6. `migrations/007_notes.sql` - the Notes tab.
 
 Existing tasks are kept. Tasks you already marked "priority" become **1st priority**.
 The files contain no comments, so you can paste them straight into the console. If the console rejects several statements at once, run them one at a time in order.

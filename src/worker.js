@@ -829,6 +829,88 @@ async function deleteResource(env, user, id) {
   return json({ ok: true });
 }
 
+/* ---------- notes ("what to do next" and meeting notes) ---------- */
+
+// A note is private to its author unless shared, in which case everyone signed in can read it.
+// The author can change or delete their notes; admins can also change or delete shared ones.
+const NOTE_KINDS = ['next', 'meeting', 'general'];
+const NOTE_LIMIT = 300;
+
+const canChangeNote = (user, n) => n.author_id === user.id || (user.role === 'admin' && !!n.shared);
+
+function noteFields(body, base = {}) {
+  const pick = (k, fn) => (body[k] !== undefined ? fn(body[k]) : base[k]);
+  const kind = pick('kind', (v) => String(v));
+  if (!NOTE_KINDS.includes(kind)) return { error: 'Pick a note type.' };
+  const title = pick('title', (v) => clean(v, 150)) ?? '';
+  const text = pick('body', (v) => clean(v, 5000)) ?? '';
+  if (!title && !text) return { error: 'Write something in the note.' };
+  let date = pick('meeting_date', (v) => (v ? String(v) : null)) ?? null;
+  if (kind !== 'meeting') date = null;
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'Enter the meeting date like 2026-12-06.' };
+  return {
+    kind, title, body: text, meeting_date: date,
+    shared: pick('shared', (v) => (v ? 1 : 0)) ?? 0,
+    pinned: pick('pinned', (v) => (v ? 1 : 0)) ?? 0,
+  };
+}
+
+async function listNotes(env, user) {
+  const { results } = await env.DB.prepare(
+    `SELECT n.id, n.author_id, n.kind, n.title, n.body, n.meeting_date, n.shared, n.pinned, n.created_at, n.updated_at,
+            u.name AS author_name
+       FROM notes n JOIN users u ON u.id = n.author_id
+      WHERE n.author_id = ? OR n.shared = 1
+      ORDER BY n.pinned DESC, n.updated_at DESC LIMIT 1000`
+  ).bind(user.id).all();
+  return json({
+    notes: results.map((n) => ({ ...n, shared: !!n.shared, pinned: !!n.pinned, mine: n.author_id === user.id, can_edit: canChangeNote(user, n) })),
+  });
+}
+
+// Shared notes change what everyone sees; private ones only this person's other devices.
+const noteEmit = (env, user, shared, text) =>
+  emit(env, shared ? { by: user.id, everyone: true, userText: text } : { by: user.id, users: [user.id], admins: false });
+
+async function createNote(request, env, user) {
+  const f = noteFields(await readJson(request), { kind: 'next' });
+  if (f.error) return fail(400, f.error);
+  const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE author_id = ?').bind(user.id).first();
+  if (count.n >= NOTE_LIMIT) return fail(400, `You can keep up to ${NOTE_LIMIT} notes. Delete some first.`);
+  const now = Date.now();
+  await env.DB.prepare(
+    'INSERT INTO notes (author_id, kind, title, body, meeting_date, shared, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(user.id, f.kind, f.title, f.body, f.meeting_date, f.shared, f.pinned, now, now).run();
+  await noteEmit(env, user, f.shared, `${user.name} shared a note: ${q(f.title || f.body)}`);
+  return json({ ok: true }, 201);
+}
+
+async function updateNote(request, env, user, id) {
+  const n = await env.DB.prepare('SELECT * FROM notes WHERE id = ?').bind(id).first();
+  if (!n || !(n.author_id === user.id || n.shared)) return fail(404, 'Note not found.');
+  if (!canChangeNote(user, n)) return fail(403, 'Only the person who wrote this note can change it.');
+  const body = await readJson(request);
+  // Only the author decides whether their note is shared.
+  if (n.author_id !== user.id) delete body.shared;
+  const f = noteFields(body, n);
+  if (f.error) return fail(400, f.error);
+  await env.DB.prepare('UPDATE notes SET kind = ?, title = ?, body = ?, meeting_date = ?, shared = ?, pinned = ?, updated_at = ? WHERE id = ?')
+    .bind(f.kind, f.title, f.body, f.meeting_date, f.shared, f.pinned, Date.now(), id)
+    .run();
+  // Un-sharing must also refresh everyone, so the note disappears from their screens.
+  await noteEmit(env, user, f.shared || n.shared, null);
+  return json({ ok: true });
+}
+
+async function deleteNote(env, user, id) {
+  const n = await env.DB.prepare('SELECT * FROM notes WHERE id = ?').bind(id).first();
+  if (!n || !(n.author_id === user.id || n.shared)) return fail(404, 'Note not found.');
+  if (!canChangeNote(user, n)) return fail(403, 'Only the person who wrote this note can delete it.');
+  await env.DB.prepare('DELETE FROM notes WHERE id = ?').bind(id).run();
+  await noteEmit(env, user, n.shared, null);
+  return json({ ok: true });
+}
+
 /* ---------- profile photos ---------- */
 
 // The page shrinks every photo to a small square JPEG before upload; the server re-checks size and type.
@@ -1132,6 +1214,7 @@ async function deleteUser(env, admin, id) {
     env.DB.prepare('UPDATE recurring_tasks SET assigned_by = NULL WHERE assigned_by = ?').bind(id),
     env.DB.prepare('DELETE FROM recurring_tasks WHERE assignee_id = ?').bind(id),
     env.DB.prepare('DELETE FROM resources WHERE user_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM notes WHERE author_id = ?').bind(id),
     env.DB.prepare('DELETE FROM avatars WHERE user_id = ?').bind(id),
     env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id),
     env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id),
@@ -1201,6 +1284,13 @@ export default {
       const resMatch = path.match(/^\/api\/resources\/(\d+)$/);
       if (resMatch && (method === 'PATCH' || method === 'PUT')) return await updateResource(request, env, user, Number(resMatch[1]));
       if (resMatch && method === 'DELETE') return await deleteResource(env, user, Number(resMatch[1]));
+
+      // Notes: every signed-in person (permissions checked in the handlers)
+      if (path === '/api/notes' && method === 'GET') return await listNotes(env, user);
+      if (path === '/api/notes' && method === 'POST') return await createNote(request, env, user);
+      const noteMatch = path.match(/^\/api\/notes\/(\d+)$/);
+      if (noteMatch && (method === 'PATCH' || method === 'PUT')) return await updateNote(request, env, user, Number(noteMatch[1]));
+      if (noteMatch && method === 'DELETE') return await deleteNote(env, user, Number(noteMatch[1]));
 
       if (path === '/api/avatar' && method === 'POST') return await setAvatar(request, env, user);
       if (path === '/api/avatar' && method === 'DELETE') return await removeAvatar(env, user, user.id);
@@ -1309,6 +1399,10 @@ export class Realtime extends DurableObject {
       if (!a) continue;
       let hit = false;
       let text = null;
+      if (ev.everyone) { // e.g. a shared note: every signed-in person
+        hit = true;
+        text = ev.userText ?? null;
+      }
       if (Array.isArray(ev.users) && ev.users.includes(a.userId)) {
         hit = true;
         text = ev.userText ?? null;

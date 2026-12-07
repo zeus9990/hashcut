@@ -9,7 +9,7 @@
     loading: true,
     needsSetup: false,
     user: null,
-    view: 'mine', // mine | all | log | recurring | people | teams | sheets
+    view: 'mine', // mine | all | log | recurring | people | teams | notes | sheets
     tasks: [],
     users: [],
     teams: [],
@@ -28,6 +28,9 @@
     logSeen: 0, // how far the admin had read when the Log tab was opened (entries after it are "new")
     logUnread: 0, // drives the red dot on the Log tab
     logKind: 'all', // all | added | done | rescheduled
+    notes: [], // own notes plus notes others shared with everyone
+    noteKind: 'all', // all | next | meeting | general | __pinned
+    noteQuery: '',
   };
   let animating = false;
   const live = { ws: null, on: false, wanted: false, retry: 0, retryTimer: null, pingTimer: null, refreshTimer: null, dirty: false, catchUp: false, hiddenAt: 0 };
@@ -84,6 +87,7 @@
     copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
     log: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    note: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/>',
     share: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
     alert: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
   };
@@ -413,6 +417,7 @@
   async function loadUsers() { state.users = (await api('/users')).users; }
   async function loadTeams() { state.teams = (await api('/teams')).teams; }
   async function loadRecurring() { state.recurring = (await api('/recurring')).recurring; }
+  async function loadNotes() { state.notes = (await api('/notes')).notes; }
   async function loadResources() { state.resources = (await api('/resources')).resources; }
 
   // The red dot only needs a count. A failure here (for example the log migration has not been run yet)
@@ -455,6 +460,7 @@
       if (view === 'people' || view === 'teams') await Promise.all([loadUsers(), loadTeams()]);
       else if (view === 'recurring') await Promise.all([state.user.role === 'admin' ? loadUsers() : null, loadRecurring()]);
       else if (view === 'sheets') await loadResources();
+      else if (view === 'notes') await loadNotes();
       else if (view === 'log') await Promise.all([loadUsers(), loadLog({ fresh: true })]);
       else {
         await loadTasks();
@@ -501,6 +507,7 @@
       if (state.user.role === 'admin') await Promise.all([loadUsers(), loadTeams()]);
       if (state.view === 'recurring') await loadRecurring();
       if (state.view === 'sheets') await loadResources();
+      if (state.view === 'notes') await loadNotes();
       if (state.user.role === 'admin') {
         if (state.view === 'log') await loadLog(); // already looking at it: new entries count as read
         else await loadLogUnread();
@@ -795,7 +802,7 @@
     const tabs = [['mine', 'My tasks', 'Mine', 'tasks']];
     if (admin) tabs.push(['all', 'All tasks', 'All', 'layers'], ['log', 'Log', 'Log', 'log'], ['recurring', 'Repeating', 'Repeat', 'repeat'], ['people', 'People', 'People', 'users'], ['teams', 'Teams', 'Teams', 'tag']);
     else tabs.push(['recurring', 'Repeating', 'Repeat', 'repeat']); // members manage the repeating tasks they set up
-    tabs.push(['sheets', 'Sheets', 'Sheets', 'grid']);
+    tabs.push(['notes', 'Notes', 'Notes', 'note'], ['sheets', 'Sheets', 'Sheets', 'grid']);
 
     const nav = h(
       'nav',
@@ -823,7 +830,7 @@
     );
 
     const page =
-      state.view === 'people' ? peopleView() : state.view === 'teams' ? teamsView() : state.view === 'recurring' ? recurringView() : state.view === 'sheets' ? sheetsView() : state.view === 'log' ? logView() : taskView(state.view === 'all');
+      state.view === 'people' ? peopleView() : state.view === 'teams' ? teamsView() : state.view === 'recurring' ? recurringView() : state.view === 'sheets' ? sheetsView() : state.view === 'notes' ? notesView() : state.view === 'log' ? logView() : taskView(state.view === 'all');
     page.classList.add('has-nav');
     return h('div', null, header, page);
   }
@@ -1847,6 +1854,175 @@
     );
   }
 
+  /* ---------- notes: what to do next, meeting notes ---------- */
+
+  const NOTE_KINDS = [
+    ['next', 'Next up', 'What to do next'],
+    ['meeting', 'Meetings', 'Meeting notes'],
+    ['general', 'General', 'General note'],
+  ];
+  const NOTE_LABEL = Object.fromEntries(NOTE_KINDS.map(([k, , long]) => [k, long]));
+  const NOTE_ICON = { next: 'zap', meeting: 'users', general: 'note' };
+  const todayInput = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  const fmtDay = (ymd) => { const [y, m, d] = ymd.split('-').map(Number); return fmtDate(new Date(y, m - 1, d)); };
+
+  function noteDialog(n, kind) {
+    const editing = !!n;
+    const ownNote = !n || n.mine;
+    const startKind = n ? n.kind : kind && kind !== 'all' && kind !== '__pinned' ? kind : 'next';
+    const dateField = h(
+      'label',
+      { class: 'field', hidden: startKind !== 'meeting' },
+      h('span', null, 'Meeting date'),
+      h('input', { type: 'date', name: 'meeting_date', value: (n && n.meeting_date) || todayInput() })
+    );
+    formDialog({
+      title: editing ? 'Edit note' : 'New note',
+      submit: editing ? 'Save changes' : 'Save note',
+      fields: [
+        h(
+          'label',
+          { class: 'field' },
+          h('span', null, 'Type'),
+          h(
+            'select',
+            { name: 'kind', value: startKind, onchange: (e) => { dateField.hidden = e.target.value !== 'meeting'; } },
+            NOTE_KINDS.map(([k, , long]) => h('option', { value: k }, long))
+          )
+        ),
+        dateField,
+        h('label', { class: 'field' }, h('span', null, 'Title (optional)'), h('input', { type: 'text', name: 'title', maxlength: 150, placeholder: 'e.g. Weekly sync with the BD team', value: n ? n.title : '' })),
+        h(
+          'label',
+          { class: 'field' },
+          h('span', null, 'Note'),
+          h('textarea', { name: 'body', maxlength: 5000, rows: 8, placeholder: 'What was decided, who does what, what comes next…' }, n ? n.body : '')
+        ),
+        ownNote
+          ? h('label', { class: 'check-row' }, h('input', { type: 'checkbox', name: 'shared', checked: !!(n && n.shared) }), 'Share with the whole team (everyone can read it)')
+          : h('p', { class: 'hint' }, `Written by ${n.author_name}. Shared with the whole team.`),
+        h('label', { class: 'check-row' }, h('input', { type: 'checkbox', name: 'pinned', checked: !!(n && n.pinned) }), 'Pin to the top'),
+      ],
+      onSubmit: async (fd) => {
+        const body = {
+          kind: fd.get('kind'),
+          meeting_date: fd.get('kind') === 'meeting' ? fd.get('meeting_date') || null : null,
+          title: fd.get('title'),
+          body: fd.get('body'),
+          pinned: fd.get('pinned') === 'on',
+        };
+        if (ownNote) body.shared = fd.get('shared') === 'on';
+        if (!String(body.title).trim() && !String(body.body).trim()) throw new Error('Write something in the note.');
+        if (editing) await api('/notes/' + n.id, { method: 'PATCH', body });
+        else await api('/notes', { method: 'POST', body });
+        await loadNotes();
+        render();
+        toast(editing ? 'Note saved.' : body.shared ? 'Note saved and shared with the team.' : 'Note saved.');
+      },
+    });
+  }
+
+  async function toggleNotePin(n) {
+    try {
+      await api('/notes/' + n.id, { method: 'PATCH', body: { pinned: !n.pinned } });
+      await loadNotes();
+      render();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function removeNote(n) {
+    if (!confirm(`Delete this note${n.title ? ` "${n.title}"` : ''}? This cannot be undone.`)) return;
+    try {
+      await api('/notes/' + n.id, { method: 'DELETE' });
+      await loadNotes();
+      render();
+      toast('Note deleted.');
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function noteCard(n, i) {
+    const bodyEl = n.body ? h('p', { class: 'note-body' }, n.body) : null;
+    const long = n.body.length > 280 || n.body.split('\n').length > 6;
+    const more = long
+      ? h('button', { class: 'link', type: 'button', onclick: (e) => { const open = bodyEl.classList.toggle('open'); e.currentTarget.textContent = open ? 'Show less' : 'Show more'; } }, 'Show more')
+      : null;
+    const author = n.mine ? 'You' : n.author_name;
+    const li = h(
+      'li',
+      { class: `card note k-${n.kind}` + (n.pinned ? ' is-pinned' : '') },
+      h(
+        'div',
+        { class: 'chips' },
+        h('span', { class: 'chip note-kind' }, icon(NOTE_ICON[n.kind], 13), NOTE_LABEL[n.kind], n.meeting_date ? ` · ${fmtDay(n.meeting_date)}` : ''),
+        n.shared ? h('span', { class: 'chip repeat' }, icon('users', 13), 'Team') : h('span', { class: 'chip' }, 'Only you'),
+        n.pinned ? h('span', { class: 'chip prio p3' }, icon('star', 13), 'Pinned') : null
+      ),
+      n.title ? h('strong', { class: 'note-title' }, n.title) : null,
+      bodyEl,
+      more,
+      h('small', { class: 'note-meta' }, `${author} · ${n.updated_at !== n.created_at ? 'edited ' : ''}${timeAgo(n.updated_at)}`),
+      n.can_edit
+        ? h(
+            'div',
+            { class: 'row-actions' },
+            h('button', { class: 'link', type: 'button', onclick: () => noteDialog(n) }, 'Edit'),
+            h('button', { class: 'link', type: 'button', onclick: () => toggleNotePin(n) }, n.pinned ? 'Unpin' : 'Pin'),
+            h('button', { class: 'link danger', type: 'button', onclick: () => removeNote(n) }, 'Delete')
+          )
+        : null
+    );
+    li.style.setProperty('--i', Math.min(i, 12));
+    return li;
+  }
+
+  function notesView() {
+    const items = state.notes;
+    const head = h(
+      'div',
+      { class: 'page-head' },
+      h('div', null, h('h1', null, 'Notes'), h('p', { class: 'summary' }, 'What to do next and meeting notes. Private unless you share them with the team.')),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => noteDialog(null, state.noteKind) }, icon('plus', 18), 'New note')
+    );
+    if (!items.length) {
+      return h('main', { class: 'page' }, head, emptyState('No notes yet. Jot down what to do next, or keep notes from a meeting and share them with the team.'));
+    }
+
+    const listBox = h('div');
+    function fill() {
+      const q = state.noteQuery.trim().toLowerCase();
+      const list = items.filter((n) => {
+        const inKind = state.noteKind === 'all' || (state.noteKind === '__pinned' ? n.pinned : n.kind === state.noteKind);
+        return inKind && (!q || `${n.title} ${n.body} ${n.author_name}`.toLowerCase().includes(q));
+      });
+      listBox.replaceChildren(list.length ? h('ul', { class: 'cards notes' }, list.map(noteCard)) : emptyState('Nothing matches. Try a different word or type.'));
+    }
+    const chip = (key, label, count) =>
+      h('button', { type: 'button', class: 'cat' + (state.noteKind === key ? ' on' : ''), 'aria-pressed': String(state.noteKind === key), onclick: () => { state.noteKind = key; render(); } }, label, h('span', { class: 'n' }, count));
+    const pinned = items.filter((n) => n.pinned).length;
+    fill();
+    return h(
+      'main',
+      { class: 'page' },
+      head,
+      h('input', {
+        type: 'search', class: 'search', placeholder: 'Search notes…', 'aria-label': 'Search notes', autocomplete: 'off',
+        value: state.noteQuery, oninput: (e) => { state.noteQuery = e.target.value; fill(); },
+      }),
+      h(
+        'div',
+        { class: 'cat-row', role: 'group', 'aria-label': 'Filter notes' },
+        chip('all', 'All', items.length),
+        pinned ? chip('__pinned', 'Pinned', pinned) : null,
+        NOTE_KINDS.map(([k, short]) => chip(k, short, items.filter((n) => n.kind === k).length))
+      ),
+      listBox
+    );
+  }
+
   /* ---------- activity log (admins) ---------- */
 
   const LOG_KINDS = [
@@ -1999,6 +2175,7 @@
     state.users = [];
     state.recurring = [];
     state.resources = [];
+    state.notes = [];
     state.log = [];
     state.logUnread = 0;
     state.logSeen = 0;
