@@ -1124,7 +1124,7 @@
       danger: true,
       fields: [
         h('p', { class: 'del-title' }, t.title),
-        h('p', { class: 'hint' }, `It will be removed completely${isAdmin ? '' : ' from your list'}. This cannot be undone.${isAdmin ? '' : ' Your admin can see that you deleted it.'}`),
+        h('p', { class: 'hint' }, `It will be removed completely${isAdmin ? '' : ' from your list'}. This cannot be undone.`),
         t.repeat ? h('p', { class: 'hint' }, 'This is one copy of a repeating task, so the next copy will still appear. To stop it, pause or delete it under Repeating.') : null,
       ],
       onSubmit: async () => {
@@ -1329,7 +1329,6 @@
       title: opts.repeating ? 'Add a repeating task' : personal ? (editing ? 'Edit your task' : 'Add a task for yourself') : editing ? 'Edit task' : 'Assign a task',
       submit: opts.repeating ? 'Schedule task' : editing ? 'Save changes' : personal ? 'Add task' : 'Assign task',
       fields: [
-        !isAdmin ? h('p', { class: 'hint' }, editing ? 'Your admin is told when you change the deadline.' : 'Your admin can see tasks you add (including repeating ones), and is told when you add or finish one.') : null,
         h('label', { class: 'field' }, h('span', null, 'Title'), h('input', { type: 'text', name: 'title', required: true, maxlength: 200, value: task ? task.title : '' })),
         h('label', { class: 'field' }, h('span', null, 'Details (optional)'), h('textarea', { name: 'description', maxlength: 2000 }, task ? task.description : '')),
         deadlineLabel,
