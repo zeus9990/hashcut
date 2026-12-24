@@ -526,9 +526,10 @@ async function fetchTask(env, id) {
 function taskPermissions(user, task) {
   const personal = task.assignee_role === 'admin'; // an admin's private to-do
   const canManage = personal ? task.assignee_id === user.id : user.role === 'admin';
-  // A member may edit (but not delete or re-prioritise) a task they added for themselves.
+  // A member may edit (but not re-prioritise) a task they added for themselves, and delete any task on their own list.
   const ownAdded = !personal && user.role === 'member' && task.assignee_id === user.id && task.assigned_by === user.id;
-  return { personal, canManage, canEdit: canManage || ownAdded, canTick: canManage || task.assignee_id === user.id };
+  const onOwnList = task.assignee_id === user.id;
+  return { personal, canManage, canEdit: canManage || ownAdded, canTick: canManage || onOwnList, canDelete: canManage || onOwnList };
 }
 
 async function updateTask(request, env, user, id) {
@@ -608,12 +609,40 @@ async function deleteTask(env, user, id) {
   const task = await fetchTask(env, id);
   if (!task) return fail(404, 'Task not found.');
   const perm = taskPermissions(user, task);
-  if (!perm.canManage) return fail(403, 'You cannot delete this task.');
-  await env.DB.batch([
+  if (!perm.canDelete) return fail(403, 'You cannot delete this task.');
+
+  const byMember = !perm.canManage; // an employee deleting a task from their own list
+  const statements = [];
+  if (byMember) {
+    // The task is gone for good afterwards, so the log keeps a copy of what it said. Unlike other log entries
+    // this one is written in the same transaction: a task can never be deleted without leaving a record.
+    // Selecting from the task itself means two quick taps cannot log the same deletion twice.
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO activity_log (actor_id, actor_name, kind, task_id, task_title, details, created_at)
+         SELECT ?, ?, 'deleted', t.id, t.title,
+                json_object('description', t.description, 'status', t.status, 'deadline', t.deadline, 'priority', t.priority,
+                            'repeat', r.repeat, 'self_added', t.assigned_by IS t.assignee_id, 'assigned_by', b.name),
+                ?
+           FROM tasks t
+           LEFT JOIN users b ON b.id = t.assigned_by
+           LEFT JOIN recurring_tasks r ON r.id = t.recurring_id
+          WHERE t.id = ?`
+      ).bind(user.id, user.name, Date.now(), id)
+    );
+  }
+  statements.push(
     env.DB.prepare('DELETE FROM task_blockers WHERE task_id = ?').bind(id),
-    env.DB.prepare('DELETE FROM tasks WHERE id = ?').bind(id),
-  ]);
-  await emit(env, { by: user.id, users: [task.assignee_id], admins: !perm.personal, userText: `${q(task.title)} was removed` });
+    env.DB.prepare('DELETE FROM tasks WHERE id = ?').bind(id)
+  );
+  await env.DB.batch(statements);
+  await emit(env, {
+    by: user.id,
+    users: [task.assignee_id],
+    admins: !perm.personal,
+    userText: `${q(task.title)} was removed`,
+    adminText: byMember ? `${user.name} deleted a task: ${q(task.title)}` : null,
+  });
   return json({ ok: true });
 }
 
@@ -997,7 +1026,8 @@ async function resolveBlocker(env, user, id) {
 /* ---------- activity log (admin) ---------- */
 
 // What gets logged: an employee adding a task for themselves ('added'), finishing a task
-// ('done') and changing the deadline of a task they added ('rescheduled').
+// ('done'), changing the deadline of a task they added ('rescheduled') and deleting a task
+// from their list ('deleted', written by deleteTask together with a copy of the task).
 // Progress changes (To do / In progress) are deliberately not logged.
 // A failed log write never blocks the action itself.
 async function logEvent(env, user, kind, task, oldValue, newValue) {
@@ -1029,15 +1059,21 @@ async function unreadCount(env, user) {
   return row.n;
 }
 
-// Newest first. `seen_id` is how far this admin had read before now, so the page can mark what is new.
+function logEntry({ details, ...e }) {
+  let parsed = null;
+  try { parsed = details ? JSON.parse(details) : null; } catch { /* unreadable: show the entry without details */ }
+  return { ...e, details: parsed };
+}
+
+// Newest first. `deleted` is fetched on its own so that busy days cannot push deletions out of the Deleted view.
+// `seen_id` is how far this admin had read before now, so the page can mark what is new.
 async function listLog(env, user) {
-  const [rows, me] = await env.DB.batch([
-    env.DB.prepare(
-      'SELECT id, actor_id, actor_name, kind, task_id, task_title, old_value, new_value, created_at FROM activity_log ORDER BY id DESC LIMIT 200'
-    ),
+  const [rows, deleted, me] = await env.DB.batch([
+    env.DB.prepare('SELECT * FROM activity_log ORDER BY id DESC LIMIT 200'),
+    env.DB.prepare("SELECT * FROM activity_log WHERE kind = 'deleted' ORDER BY id DESC LIMIT 500"),
     env.DB.prepare('SELECT log_seen_id FROM users WHERE id = ?').bind(user.id),
   ]);
-  return json({ entries: rows.results, seen_id: me.results[0] ? me.results[0].log_seen_id : 0, unread: await unreadCount(env, user) });
+  return json({ entries: rows.results.map(logEntry), deleted: deleted.results.map(logEntry), seen_id: me.results[0] ? me.results[0].log_seen_id : 0, unread: await unreadCount(env, user) });
 }
 
 async function markLogSeen(request, env, user) {

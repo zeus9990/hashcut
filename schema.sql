@@ -96,14 +96,16 @@ CREATE TABLE IF NOT EXISTS activity_log (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   actor_id   INTEGER NOT NULL,
   actor_name TEXT NOT NULL,
-  kind       TEXT NOT NULL CHECK (kind IN ('added', 'done', 'rescheduled')),
+  kind       TEXT NOT NULL CHECK (kind IN ('added', 'done', 'rescheduled', 'deleted')),
   task_id    INTEGER,
   task_title TEXT NOT NULL,
   old_value  TEXT,
   new_value  TEXT,
+  details    TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_log_created ON activity_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_log_kind ON activity_log(kind, id);
 
 CREATE TABLE IF NOT EXISTS notes (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,

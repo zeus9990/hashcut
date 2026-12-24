@@ -3,8 +3,9 @@
 A small task manager for your organisation, running entirely on Cloudflare (Workers + D1, free tier is enough).
 
 - Members sign in with a username and password and see their own tasks. Each task has three states: **To do**, **In progress** and **Done**, changed with one tap.
-- **Members can add their own tasks:** an employee taps **Add task** and the task goes on their own list, so admins no longer have to assign everything. These tasks are marked **Self-added**, show up in the admin's **All tasks** like any other task, and can be edited by the employee (title, details and deadline) but not deleted or given a priority. Only admins set priority and delete tasks.
-- **Activity log (admins):** the **Log** tab lists what employees do on their own: adding a task for themselves, finishing a task, and changing the deadline of a task they added (with the old and new time). Progress changes (To do / In progress) are not logged. A **red dot** on the Log tab shows there are entries you have not read yet; it clears when you open the tab, and new entries are tagged **New** until you leave. Entries are kept for 90 days.
+- **Members can add their own tasks:** an employee taps **Add task** and the task goes on their own list, so admins no longer have to assign everything. These tasks are marked **Self-added**, show up in the admin's **All tasks** like any other task, and can be edited by the employee (title, details and deadline). Only admins set priority.
+- **Members can delete tasks from their own list**, both self-added ones and ones an admin assigned, after a Yes / No confirmation. The task is removed for good, and a copy of what it said is kept in the admin's Log.
+- **Activity log (admins):** the **Log** tab lists what employees do on their own: adding a task for themselves, finishing a task, deleting a task, and changing the deadline of a task they added (with the old and new time). The **Deleted tasks** filter shows every task employees deleted, with its details, status, deadline and who assigned it. Progress changes (To do / In progress) are not logged. A **red dot** on the Log tab shows there are entries you have not read yet; it clears when you open the tab, and new entries are tagged **New** until you leave. Entries are kept for 90 days.
 - **Priority levels:** admins can mark a task as **1st, 2nd or 3rd priority**. Each level has its own coloured tag (1st pulses red), and priority tasks are pinned to the top of the person's list in that order. The WhatsApp message names the level. Admins can filter All tasks by level.
 - **Repeating tasks:** admins can make a task repeat **every day, every weekday (Mon-Fri) or every week**, with an optional due time. A fresh copy appears in the person's list automatically each time it is due, tagged "Daily" / "Weekdays" / "Weekly". The **Repeating** tab lists every schedule with Edit, Pause/Resume and Delete. Copies already created are kept if a schedule is deleted.
 - **Notes:** a **Notes** tab for everyone, for short "what to do next" lists, meeting notes (with the meeting date) and general notes. Notes are private unless you tick **Share with the whole team**; shared notes appear for everyone live. Search, filter by type, and pin the important ones. Only the author can edit or delete a note; admins can also edit or delete shared notes.
@@ -75,7 +76,7 @@ It runs on the Workers Free plan (Durable Objects are limited to SQLite-backed o
 Run each migration you have not run yet, in order, once each in the D1 console (Storage & Databases > D1 > team-tasks-db > Console), or from VS Code:
 
 ```bash
-npx wrangler d1 execute team-tasks-db --remote --file=migrations/007_notes.sql
+npx wrangler d1 execute team-tasks-db --remote --file=migrations/008_deleted_tasks_log.sql
 ```
 
 1. `migrations/002_teams.sql` - the Teams list.
@@ -84,6 +85,7 @@ npx wrangler d1 execute team-tasks-db --remote --file=migrations/007_notes.sql
 4. `migrations/005_repeating_sheets_photos.sql` - repeating tasks, saved sheets and profile photos.
 5. `migrations/006_activity_log.sql` - the activity log and the red-dot "read up to here" marker for each admin.
 6. `migrations/007_notes.sql` - the Notes tab.
+7. `migrations/008_deleted_tasks_log.sql` - lets the activity log record deleted tasks. Existing log entries are kept.
 
 Existing tasks are kept. Tasks you already marked "priority" become **1st priority**.
 The files contain no comments, so you can paste them straight into the console. If the console rejects several statements at once, run them one at a time in order.

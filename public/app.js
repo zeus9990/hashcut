@@ -27,7 +27,8 @@
     log: [], // activity log entries (admins)
     logSeen: 0, // how far the admin had read when the Log tab was opened (entries after it are "new")
     logUnread: 0, // drives the red dot on the Log tab
-    logKind: 'all', // all | added | done | rescheduled
+    logDeleted: [], // tasks employees deleted, with a copy of what each one said
+    logKind: 'all', // all | added | done | rescheduled | deleted
     notes: [], // own notes plus notes others shared with everyone
     noteKind: 'all', // all | next | meeting | general | __pinned
     noteQuery: '',
@@ -70,6 +71,7 @@
   const ICONS = {
     sun: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
     moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
     chat: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
     plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
     clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
@@ -429,6 +431,7 @@
   async function loadLog({ fresh = false } = {}) {
     const r = await api('/log');
     state.log = r.entries;
+    state.logDeleted = r.deleted || [];
     if (fresh) state.logSeen = r.seen_id;
     const top = r.entries.length ? r.entries[0].id : 0;
     if (top > r.seen_id) await api('/log/seen', { method: 'POST', body: { upto: top } });
@@ -1045,12 +1048,12 @@
     if (mine && !personal && open) {
       actions.push(h('button', { class: 'link warn', type: 'button', onclick: () => blockerDialog(t) }, icon('alert', 14), 'Report a blocker'));
     }
-    // Members can edit tasks they added for themselves (not delete them); admins manage everything.
+    // Members can edit tasks they added for themselves and delete anything on their own list; admins manage everything.
     const ownAdded = mine && !personal && t.self_added && state.user.role === 'member';
     // Every shareable task gets a direct link (an admin's private to-do is not shareable).
     if (!personal) actions.push(h('button', { class: 'link', type: 'button', title: 'Copy a direct link to this task', onclick: () => copyTaskLink(t) }, icon('share', 14), 'Copy link'));
     if (manage || ownAdded) actions.push(h('button', { class: 'link', type: 'button', onclick: () => taskDialog(t) }, 'Edit'));
-    if (manage) actions.push(h('button', { class: 'link danger', type: 'button', onclick: () => removeTask(t) }, 'Delete'));
+    if (manage || mine) actions.push(h('button', { class: 'link danger', type: 'button', onclick: () => removeTask(t) }, 'Delete'));
 
     const li = h(
       'li',
@@ -1112,16 +1115,25 @@
     });
   }
 
-  async function removeTask(t) {
-    if (!confirm(`Delete "${t.title}"? This cannot be undone.`)) return;
-    try {
-      await api('/tasks/' + t.id, { method: 'DELETE' });
-      await loadTasks();
-      render();
-      toast('Task deleted.');
-    } catch (e) {
-      toast(e.message);
-    }
+  function removeTask(t) {
+    const isAdmin = state.user.role === 'admin';
+    formDialog({
+      title: 'Delete this task?',
+      submit: 'Yes, delete',
+      cancel: 'No, keep it',
+      danger: true,
+      fields: [
+        h('p', { class: 'del-title' }, t.title),
+        h('p', { class: 'hint' }, `It will be removed completely${isAdmin ? '' : ' from your list'}. This cannot be undone.${isAdmin ? '' : ' Your admin can see that you deleted it.'}`),
+        t.repeat ? h('p', { class: 'hint' }, 'This is one copy of a repeating task, so the next copy will still appear. To stop it, pause or delete it under Repeating.') : null,
+      ],
+      onSubmit: async () => {
+        await api('/tasks/' + t.id, { method: 'DELETE' });
+        await loadTasks();
+        render();
+        toast('Task deleted.');
+      },
+    });
   }
 
   /* ---------- dialogs ---------- */
@@ -1183,9 +1195,9 @@
     return [repeatLabel, dayLabel, timeLabel];
   }
 
-  function formDialog({ title, fields, submit, onSubmit }) {
+  function formDialog({ title, fields, submit, onSubmit, cancel = 'Cancel', danger = false }) {
     const err = h('p', { class: 'form-error', role: 'alert' });
-    const btn = h('button', { class: 'btn primary', type: 'submit' }, submit);
+    const btn = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'submit' }, submit);
     const dlg = h('dialog', { class: 'dlg' });
     const form = h('form', {
       onsubmit: async (e) => {
@@ -1206,7 +1218,7 @@
       h('h2', null, title),
       ...fields.filter(Boolean), // DOM append() would print a null field as the word "null"
       err,
-      h('div', { class: 'dlg-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, 'Cancel'), btn)
+      h('div', { class: 'dlg-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, cancel), btn)
     );
     dlg.append(form);
     dlg.addEventListener('close', () => dlg.remove());
@@ -2030,8 +2042,9 @@
     ['added', 'Added'],
     ['done', 'Finished'],
     ['rescheduled', 'Deadline changed'],
+    ['deleted', 'Deleted tasks'],
   ];
-  const LOG_ICON = { added: 'plus', done: 'check', rescheduled: 'clock' };
+  const LOG_ICON = { added: 'plus', done: 'check', rescheduled: 'clock', deleted: 'trash' };
   const fmtWhen = (iso) => {
     if (!iso) return 'no deadline';
     const d = new Date(iso);
@@ -2049,18 +2062,34 @@
       return [h('strong', null, e.actor_name), ' added a task for themselves: ', title, e.new_value ? ` · due ${fmtWhen(e.new_value)}` : ' · no deadline'];
     }
     if (e.kind === 'done') return [h('strong', null, e.actor_name), ' finished ', title];
+    if (e.kind === 'deleted') return [h('strong', null, e.actor_name), ' deleted ', title];
     return [h('strong', null, e.actor_name), ' changed the deadline of ', title, ` from ${fmtWhen(e.old_value)} to ${fmtWhen(e.new_value)}`];
+  }
+
+  // What a deleted task said, from the copy kept in the log.
+  function deletedDetails(e) {
+    const d = e.details;
+    if (!d) return null;
+    const facts = [
+      `Was ${STATUS_LABEL[d.status] || d.status}`,
+      d.deadline ? `due ${fmtWhen(d.deadline)}` : 'no deadline',
+      d.priority ? PRIO_LABEL[d.priority] : null,
+      d.repeat ? `repeats: ${REPEAT_SHORT[d.repeat]}` : null,
+      d.self_added ? 'self-added' : d.assigned_by ? `assigned by ${d.assigned_by}` : null,
+    ];
+    return [h('small', null, facts.filter(Boolean).join(' · ')), d.description ? h('p', { class: 'log-desc' }, d.description) : null];
   }
 
   function logView() {
     const entries = state.log;
-    const count = (k) => (k === 'all' ? entries.length : entries.filter((e) => e.kind === k).length);
-    const shown = state.logKind === 'all' ? entries : entries.filter((e) => e.kind === state.logKind);
+    const ofKind = (k) => (k === 'all' ? entries : k === 'deleted' ? state.logDeleted : entries.filter((e) => e.kind === k));
+    const count = (k) => ofKind(k).length;
+    const shown = ofKind(state.logKind);
 
     const head = h(
       'div',
       { class: 'page-head' },
-      h('div', null, h('h1', null, 'Activity log'), h('p', { class: 'summary' }, 'When employees add tasks for themselves, finish them or change a deadline. Kept for 90 days.'))
+      h('div', null, h('h1', null, 'Activity log'), h('p', { class: 'summary' }, 'When employees add tasks for themselves, finish or delete them, or change a deadline. Kept for 90 days.'))
     );
 
     const chips = h(
@@ -2072,7 +2101,7 @@
     );
 
     if (!entries.length) {
-      return h('main', { class: 'page' }, head, emptyState('Nothing logged yet. It fills up when an employee adds a task for themselves, finishes one or moves a deadline.'));
+      return h('main', { class: 'page' }, head, emptyState('Nothing logged yet. It fills up when an employee adds a task for themselves, finishes or deletes one, or moves a deadline.'));
     }
 
     const items = shown.map((e, i) => {
@@ -2088,6 +2117,7 @@
           'div',
           { class: 'log-body' },
           h('p', null, logSentence(e)),
+          e.kind === 'deleted' ? deletedDetails(e) : null,
           h('small', null, `${timeAgo(e.created_at)} · ${fmtDate(when)}, ${fmtTime(when)}`)
         ),
         fresh ? h('span', { class: 'new-tag' }, 'New') : null
@@ -2096,7 +2126,7 @@
       return li;
     });
 
-    return h('main', { class: 'page' }, head, chips, shown.length ? h('ul', { class: 'log-list' }, items) : emptyState('Nothing of this kind yet.'));
+    return h('main', { class: 'page' }, head, chips, shown.length ? h('ul', { class: 'log-list' }, items) : emptyState(state.logKind === 'deleted' ? 'No employee has deleted a task in the last 90 days.' : 'Nothing of this kind yet.'));
   }
 
   /* ---------- teams ---------- */
@@ -2177,6 +2207,7 @@
     state.resources = [];
     state.notes = [];
     state.log = [];
+    state.logDeleted = [];
     state.logUnread = 0;
     state.logSeen = 0;
     state.animate = true;
